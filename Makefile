@@ -2,6 +2,7 @@
 # Poenostavljen Makefile za baRadio
 CC = gcc
 SRC = src/main.c
+RESOURCE_OBJ = baradio-resources.o
 TARGET = baradio
 PKGS = gtk+-3.0 ayatana-appindicator3-0.1 sqlite3 gstreamer-1.0
 CFLAGS = $(shell pkg-config --cflags $(PKGS))
@@ -9,11 +10,16 @@ LDFLAGS = $(shell pkg-config --libs $(PKGS))
 
 all: $(TARGET)
 
-$(TARGET): $(SRC)
+$(TARGET): $(SRC) $(RESOURCE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+$(RESOURCE_OBJ): resources/baradio.gresource.xml resources/style.css resources/theme.ini
+	@set -e; trap 'rm -f $@.c' EXIT; \
+		glib-compile-resources --sourcedir=resources --generate-source --target=$@.c $<; \
+		$(CC) $(CFLAGS) -c -o $@ $@.c
+
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) $(RESOURCE_OBJ)
 
 
 install:

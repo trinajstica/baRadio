@@ -1,0 +1,6 @@
+<gresources>
+  <gresource prefix="/si/baradio">
+    <file>style.css</file>
+    <file>theme.ini</file>
+  </gresource>
+</gresources>

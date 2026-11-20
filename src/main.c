@@ -37,7 +37,6 @@ static void update_current_playing_item();
 static char *get_setting(const char *key);
 static void set_setting(const char *key, const char *value);
 void on_toggle_favorite(GtkMenuItem *item, gpointer user_data);
-static void on_fav_toggle_clicked(GtkButton *button, gpointer user_data);
 // History logging (do not touch DB)
 static const char *get_config_dir();
 static gboolean load_history_setting(void);
@@ -47,7 +46,6 @@ static void sanitize_filename(const char *in, char *out, size_t outlen);
 static void on_toggle_history(GtkCheckMenuItem *item, gpointer user_data);
 // Globals for favorite filter
 static gboolean favorite_filter_enabled = FALSE;
-static GtkWidget *fav_toggle_button = NULL;
 // History logging flag
 static gboolean history_logging_enabled = FALSE;
 
@@ -464,105 +462,6 @@ static void on_toggle_history(GtkCheckMenuItem *item, gpointer user_data) {
     (void)user_data;
     history_logging_enabled = gtk_check_menu_item_get_active(GTK_CHECK_MENU_ITEM(item));
     save_history_setting(history_logging_enabled);
-}
-
-// Naloži ikono iz teme kot GdkPixbuf velikosti 'size'
-static GdkPixbuf *load_icon_pixbuf(const char *icon_name, int size) {
-    GtkIconTheme *theme = gtk_icon_theme_get_default();
-    GError *err = NULL;
-    GdkPixbuf *pb = gtk_icon_theme_load_icon(theme, icon_name, size, 0, &err);
-    if (!pb) {
-        if (err) g_clear_error(&err);
-        return NULL;
-    }
-    return pb;
-}
-
-// Recolor pixbuf: nastavi RGB del slikovnih pik (ohrani alpha)
-static GdkPixbuf *recolor_pixbuf(GdkPixbuf *src, GdkRGBA color) {
-    if (!src) return NULL;
-    int w = gdk_pixbuf_get_width(src);
-    int h = gdk_pixbuf_get_height(src);
-    int n = gdk_pixbuf_get_n_channels(src);
-    int rowstride = gdk_pixbuf_get_rowstride(src);
-    gboolean has_alpha = gdk_pixbuf_get_has_alpha(src);
-    if (n < 3) return NULL;
-    GdkPixbuf *dst = gdk_pixbuf_copy(src);
-    guchar *pixels = gdk_pixbuf_get_pixels(dst);
-    for (int y = 0; y < h; y++) {
-        guchar *p = pixels + y * rowstride;
-        for (int x = 0; x < w; x++) {
-            guchar a = has_alpha ? p[3] : 255;
-            if (a != 0) {
-                p[0] = (guchar)(color.red * 255.0);
-                p[1] = (guchar)(color.green * 255.0);
-                p[2] = (guchar)(color.blue * 255.0);
-            }
-            p += n;
-        }
-    }
-    return dst;
-}
-
-// Return GtkImage for the favorites button based on state (enabled -> yellow filled icon, disabled -> monochrome)
-static GtkWidget *get_fav_image_for_state(gboolean enabled) {
-    const int size = 20; // icon size in px
-
-    // Try to load symbolic (monochrome) icon first; if not present, fall back to filled emblem
-    GdkPixbuf *pb_symbolic = load_icon_pixbuf("emblem-favorite-symbolic", size);
-    GdkPixbuf *pb_filled = NULL;
-    GdkPixbuf *pb = NULL;
-    gboolean have_symbolic = FALSE;
-    if (pb_symbolic) {
-        pb = pb_symbolic;
-        have_symbolic = TRUE;
-    } else {
-        pb_filled = load_icon_pixbuf("emblem-favorite", size);
-        pb = pb_filled;
-    }
-
-    if (!pb) {
-        // Fallback to icon name - let the theme handle it
-        return gtk_image_new_from_icon_name("emblem-favorite-symbolic", GTK_ICON_SIZE_BUTTON);
-    }
-
-    if (enabled) {
-        GdkRGBA yellow = {0};
-        yellow.red = 1.0; yellow.green = 0.84; yellow.blue = 0.0; yellow.alpha = 1.0;
-        GdkPixbuf *col = recolor_pixbuf(pb, yellow);
-        if (pb_symbolic) g_object_unref(pb_symbolic);
-        if (pb_filled) g_object_unref(pb_filled);
-        if (col) {
-            GtkWidget *img = gtk_image_new_from_pixbuf(col);
-            g_object_unref(col);
-            return img;
-        }
-    } else {
-        if (have_symbolic) {
-            // Use symbolic icon so theme provides a monochrome look
-            if (pb_symbolic) g_object_unref(pb_symbolic);
-            if (pb_filled) g_object_unref(pb_filled);
-            return gtk_image_new_from_icon_name("emblem-favorite-symbolic", GTK_ICON_SIZE_BUTTON);
-        } else {
-            // Recolor filled icon to black for a monochrome appearance
-            GdkRGBA black = {0};
-            black.red = 0.0; black.green = 0.0; black.blue = 0.0; black.alpha = 1.0;
-            GdkPixbuf *col = recolor_pixbuf(pb, black);
-            if (pb_symbolic) g_object_unref(pb_symbolic);
-            if (pb_filled) g_object_unref(pb_filled);
-            if (col) {
-                GtkWidget *img = gtk_image_new_from_pixbuf(col);
-                g_object_unref(col);
-                return img;
-            }
-        }
-    }
-
-    // Fallback: return the original pixbuf as image
-    GtkWidget *img = gtk_image_new_from_pixbuf(pb);
-    if (pb_symbolic) g_object_unref(pb_symbolic);
-    if (pb_filled) g_object_unref(pb_filled);
-    return img;
 }
 
 // Preveri ali je proces s podanim PID še živ in ali je to naša aplikacija
@@ -1110,17 +1009,19 @@ void on_toggle_favorite(GtkMenuItem *item, gpointer user_data) {
     g_free(name);
 }
 
+static void update_favorites_icon(GtkToggleButton *button) {
+    GtkImage *image = GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(button)));
+    const char *icon = gtk_toggle_button_get_active(button)
+        ? "starred-symbolic" : "non-starred-symbolic";
+    gtk_image_set_from_icon_name(image, icon, GTK_ICON_SIZE_BUTTON);
+}
+
 // Handler za klik na headerbar favorite toggle
-static void on_fav_toggle_clicked(GtkButton *button, gpointer user_data) {
-    (void)button; (void)user_data;
-    favorite_filter_enabled = !favorite_filter_enabled;
-    // Shrani v settings
+static void on_fav_toggle_clicked(GtkToggleButton *button, gpointer user_data) {
+    (void)user_data;
+    favorite_filter_enabled = gtk_toggle_button_get_active(button);
+    update_favorites_icon(button);
     set_setting("show_favorites_only", favorite_filter_enabled ? "1" : "0");
-    // Posodobi ikono gumba (lahko uporabimo isti simbol, tu ne spreminjamo ikone barve)
-    if (fav_toggle_button) {
-        GtkWidget *img = get_fav_image_for_state(favorite_filter_enabled);
-        gtk_button_set_image(GTK_BUTTON(fav_toggle_button), img);
-    }
     // Refiltiraj model
     GtkTreeModel *filter_model = GTK_TREE_MODEL(gtk_tree_view_get_model(GTK_TREE_VIEW(treeview)));
     gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(filter_model));
@@ -2467,6 +2368,43 @@ static void load_station_urls() {
     }
 }
 
+static const char theme_setting[] = "dark_theme";
+static const char dark_preference[] = "gtk-application-prefer-dark-theme";
+
+static void apply_theme(gboolean dark) {
+    g_object_set(gtk_settings_get_default(),
+                 "gtk-theme-name", "Adwaita", dark_preference, dark, NULL);
+}
+
+static void update_theme_button(GtkButton *button) {
+    gboolean dark;
+    g_object_get(gtk_settings_get_default(), dark_preference, &dark, NULL);
+    GtkImage *icon = GTK_IMAGE(gtk_button_get_image(button));
+    gtk_image_set_from_icon_name(icon, dark ? "weather-clear-symbolic" :
+                                 "weather-clear-night-symbolic", GTK_ICON_SIZE_BUTTON);
+
+    GBytes *data = g_resources_lookup_data("/si/baradio/theme.ini", G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+    gsize size;
+    const gchar *contents = g_bytes_get_data(data, &size);
+    GKeyFile *strings = g_key_file_new();
+    g_key_file_load_from_data(strings, contents, size, G_KEY_FILE_KEEP_TRANSLATIONS, NULL);
+    gchar *tooltip = g_key_file_get_locale_string(strings, "Theme", dark ? "Light" : "Dark", "sl", NULL);
+    gtk_widget_set_tooltip_text(GTK_WIDGET(button), tooltip);
+    atk_object_set_name(gtk_widget_get_accessible(GTK_WIDGET(button)), tooltip);
+    g_free(tooltip);
+    g_key_file_unref(strings);
+    g_bytes_unref(data);
+}
+
+static void on_theme_clicked(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    gboolean dark;
+    g_object_get(gtk_settings_get_default(), dark_preference, &dark, NULL);
+    apply_theme(!dark);
+    set_setting(theme_setting, dark ? "0" : "1");
+    update_theme_button(button);
+}
+
 int main(int argc, char **argv) {
 
     // Suppress noisy debug from environment unless user explicitly wants it
@@ -2490,6 +2428,18 @@ int main(int argc, char **argv) {
     gst_init(&argc, &argv);
 
     gtk_init(&argc, &argv);
+
+    gchar *saved_theme = get_setting(theme_setting);
+    if (saved_theme) {
+        apply_theme(g_strcmp0(saved_theme, "1") == 0);
+        g_free(saved_theme);
+    }
+
+    GtkCssProvider *css_provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_resource(css_provider, "/si/baradio/style.css");
+    gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
+        GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    g_object_unref(css_provider);
 
     // --- MPRIS D-Bus ---
     mpris_register();
@@ -2518,63 +2468,6 @@ int main(int argc, char **argv) {
     // Namesto tega dodamo vse gumbe ročno spodaj.
     gtk_header_bar_set_title(GTK_HEADER_BAR(header), version);
     gtk_window_set_titlebar(GTK_WINDOW(main_window), header);
-
-    // Minimalen CSS za headerbar (gumbi so vidni, ikone svetle)
-    GtkCssProvider *css_provider = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(css_provider,
-        "headerbar {\n"
-        "  background-color: #2b2f3a;\n"
-        "  color: #f5f7fa;\n"
-        "}\n"
-        "headerbar button {\n"
-        "  background: rgba(255,255,255,0.1);\n"
-        "  border-radius: 6px;\n"
-        "  border: none;\n"
-        "  color: #f5f7fa;\n"
-        "  min-width: 28px;\n"
-        "  min-height: 28px;\n"
-        "}\n"
-        "headerbar button:hover {\n"
-        "  background: rgba(255,255,255,0.2);\n"
-        "}\n"
-        "headerbar button:active {\n"
-        "  background: rgba(255,255,255,0.3);\n"
-        "}\n"
-        "#station_label { \n"
-        "  font-size: 15px; \n"
-        "  font-weight: bold; \n"
-        "  padding: 10px; \n"
-        "  /* Slightly lighter text color for improved readability */\n"
-        "  color: #9ca3af; \n"
-        "}\n"
-        ".dark #station_label { \n"
-        "  /* Slightly lighter color for dark theme */\n"
-        "  color: #f5f7fa; \n"
-        "}\n"
-        "#station_list { \n"
-        "  font-size: 16px; \n"
-        "}\n"
-        "scrolledwindow { \n"
-        "  border-radius: 6px; \n"
-        "}\n"
-        "treeview row { \n"
-        "  padding: 6px 8px; \n"
-        "}\n",
-        -1, NULL);
-    gtk_style_context_add_provider_for_screen(
-        gdk_screen_get_default(),
-        GTK_STYLE_PROVIDER(css_provider),
-        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    // Če sistem uporablja "dark theme" (gtk-application-prefer-dark-theme), dodaj razred "dark" na glavno okno
-    GtkSettings *settings = gtk_settings_get_default();
-    gboolean prefer_dark = FALSE;
-    if (settings) {
-        g_object_get(G_OBJECT(settings), "gtk-application-prefer-dark-theme", &prefer_dark, NULL);
-    }
-    if (prefer_dark && main_window) {
-        GtkStyleContext *ctx = gtk_widget_get_style_context(main_window);
-        if (ctx) gtk_style_context_add_class(ctx, "dark");
-    }
 
     // Glavni vertikalni box
     GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -2627,12 +2520,12 @@ int main(int argc, char **argv) {
     }
     // Load history logging setting (persisted to ~/.config/baradio/history_enabled)
     history_logging_enabled = load_history_setting();
-    fav_toggle_button = gtk_button_new();
-    GtkWidget *fav_img = get_fav_image_for_state(favorite_filter_enabled);
-    gtk_button_set_image(GTK_BUTTON(fav_toggle_button), fav_img);
-    gtk_button_set_relief(GTK_BUTTON(fav_toggle_button), GTK_RELIEF_NORMAL);
+    GtkWidget *fav_toggle_button = gtk_toggle_button_new();
+    gtk_button_set_image(GTK_BUTTON(fav_toggle_button), gtk_image_new());
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(fav_toggle_button), favorite_filter_enabled);
+    update_favorites_icon(GTK_TOGGLE_BUTTON(fav_toggle_button));
     gtk_widget_set_tooltip_text(fav_toggle_button, "Priljubljene (filter)");
-    g_signal_connect(fav_toggle_button, "clicked", G_CALLBACK(on_fav_toggle_clicked), NULL);
+    g_signal_connect(fav_toggle_button, "toggled", G_CALLBACK(on_fav_toggle_clicked), NULL);
 
     // Gumb za zapiranje okna (close) – ročno, ker je built-in na Plasma neviden.
     GtkWidget *close_button = gtk_button_new_with_label("✘");
@@ -2649,7 +2542,11 @@ int main(int argc, char **argv) {
     g_signal_connect_swapped(min_button, "clicked", G_CALLBACK(gtk_window_iconify), main_window);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(header), min_button);
 
-    // Srček (priljubljene) – pack_end nazadnje, da je desno od minimize in close
+    GtkWidget *theme_button = gtk_button_new();
+    gtk_button_set_image(GTK_BUTTON(theme_button), gtk_image_new());
+    update_theme_button(GTK_BUTTON(theme_button));
+    g_signal_connect(theme_button, "clicked", G_CALLBACK(on_theme_clicked), NULL);
+    gtk_header_bar_pack_end(GTK_HEADER_BAR(header), theme_button);
     gtk_header_bar_pack_end(GTK_HEADER_BAR(header), fav_toggle_button);
 
     // TreeView za prikaz postaj v scrollable oknu
