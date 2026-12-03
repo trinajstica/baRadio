@@ -4,14 +4,15 @@ CC = gcc
 SRC = src/main.c
 RESOURCE_OBJ = baradio-resources.o
 TARGET = baradio
+APP_VERSION ?= 2.12
 PKGS = gtk+-3.0 ayatana-appindicator3-0.1 sqlite3 gstreamer-1.0
-CFLAGS = $(shell pkg-config --cflags $(PKGS))
+CFLAGS = $(shell pkg-config --cflags $(PKGS)) -DBARADIO_VERSION=$(APP_VERSION)
 LDFLAGS = $(shell pkg-config --libs $(PKGS))
 
 all: $(TARGET)
 
-$(TARGET): $(SRC) $(RESOURCE_OBJ)
-	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+$(TARGET): $(SRC) $(RESOURCE_OBJ) FORCE
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(RESOURCE_OBJ) $(LDFLAGS)
 
 $(RESOURCE_OBJ): resources/baradio.gresource.xml resources/style.css resources/theme.ini
 	@set -e; trap 'rm -f $@.c' EXIT; \
@@ -70,6 +71,8 @@ install:
 	fi
 
 .PHONY: all clean install
+.PHONY: FORCE
+FORCE:
 uninstall:
 	rm -f /usr/local/bin/baradio
 	rm -f /usr/local/share/icons/hicolor/scalable/apps/baradio.svg

@@ -12,3 +12,8 @@ headerbar button {
 #station_list {
   font-size: 16px;
 }
+
+treeview.view:selected {
+  background-color: @theme_selected_bg_color;
+  color: @theme_selected_fg_color;
+}

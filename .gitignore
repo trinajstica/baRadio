@@ -1,5 +1,7 @@
 # Binarna datoteka
 baradio
+/build.sh
+/.version
 
 # Build artefakti
 *.o

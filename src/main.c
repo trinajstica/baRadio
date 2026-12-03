@@ -19,7 +19,12 @@
 void on_play_clicked(GtkButton *button, gpointer user_data);
 
 // Verzija aplikacije
-static const char *version = "baRadio v2.12, 2025";
+#ifndef BARADIO_VERSION
+#define BARADIO_VERSION 2.12
+#endif
+#define BARADIO_STRINGIFY_VALUE(value) #value
+#define BARADIO_STRINGIFY(value) BARADIO_STRINGIFY_VALUE(value)
+static const char *version = "baRadio v" BARADIO_STRINGIFY(BARADIO_VERSION) ", 2025";
 
 // Forward deklaracije
 static void on_gst_message(GstBus *bus, GstMessage *msg, gpointer user_data);
@@ -2370,10 +2375,86 @@ static void load_station_urls() {
 
 static const char theme_setting[] = "dark_theme";
 static const char dark_preference[] = "gtk-application-prefer-dark-theme";
+static GSettings *desktop_interface_settings = NULL;
+static GtkCssProvider *selection_accent_provider = NULL;
 
 static void apply_theme(gboolean dark) {
     g_object_set(gtk_settings_get_default(),
-                 "gtk-theme-name", "Adwaita", dark_preference, dark, NULL);
+                 dark_preference, dark, NULL);
+}
+
+static const gchar *get_system_accent_color(const gchar *accent_name) {
+    static const struct {
+        const gchar *name;
+        const gchar *color;
+    } accent_colors[] = {
+        {"blue", "#3584e4"},
+        {"teal", "#2190a4"},
+        {"green", "#3a944a"},
+        {"yellow", "#c88800"},
+        {"orange", "#ed5b00"},
+        {"red", "#e62d42"},
+        {"pink", "#d56199"},
+        {"purple", "#9141ac"},
+        {"slate", "#6f8396"}
+    };
+
+    for (guint i = 0; i < G_N_ELEMENTS(accent_colors); i++) {
+        if (g_strcmp0(accent_name, accent_colors[i].name) == 0) {
+            return accent_colors[i].color;
+        }
+    }
+    return NULL;
+}
+
+static void refresh_selection_accent_color(void) {
+    if (!desktop_interface_settings || !selection_accent_provider) return;
+
+    gchar *accent_name = g_settings_get_string(desktop_interface_settings, "accent-color");
+    const gchar *accent_color = get_system_accent_color(accent_name);
+    if (accent_color) {
+        GdkRGBA rgba;
+        gdk_rgba_parse(&rgba, accent_color);
+        gdouble brightness = 0.299 * rgba.red + 0.587 * rgba.green + 0.114 * rgba.blue;
+        const gchar *foreground = brightness > 0.5 ? "#1e1e1e" : "#ffffff";
+        gchar *css = g_strdup_printf(
+            "treeview.view:selected { background-color: %s; background-image: none; color: %s; }",
+            accent_color, foreground);
+        gtk_css_provider_load_from_data(selection_accent_provider, css, -1, NULL);
+        g_free(css);
+    }
+    g_free(accent_name);
+}
+
+static void on_system_accent_color_changed(GSettings *settings, gchar *key, gpointer user_data) {
+    (void)settings;
+    (void)key;
+    (void)user_data;
+    refresh_selection_accent_color();
+}
+
+static void setup_system_selection_accent(void) {
+    GSettingsSchemaSource *schema_source = g_settings_schema_source_get_default();
+    if (!schema_source) return;
+
+    GSettingsSchema *schema = g_settings_schema_source_lookup(
+        schema_source, "org.gnome.desktop.interface", TRUE);
+    if (!schema) return;
+    if (!g_settings_schema_has_key(schema, "accent-color")) {
+        g_settings_schema_unref(schema);
+        return;
+    }
+
+    desktop_interface_settings = g_settings_new_full(schema, NULL, NULL);
+    g_settings_schema_unref(schema);
+    selection_accent_provider = gtk_css_provider_new();
+    refresh_selection_accent_color();
+    gtk_style_context_add_provider_for_screen(
+        gdk_screen_get_default(),
+        GTK_STYLE_PROVIDER(selection_accent_provider),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+    g_signal_connect(desktop_interface_settings, "changed::accent-color",
+                     G_CALLBACK(on_system_accent_color_changed), NULL);
 }
 
 static void update_theme_button(GtkButton *button) {
@@ -2440,6 +2521,7 @@ int main(int argc, char **argv) {
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(),
         GTK_STYLE_PROVIDER(css_provider), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css_provider);
+    setup_system_selection_accent();
 
     // --- MPRIS D-Bus ---
     mpris_register();
