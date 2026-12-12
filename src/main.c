@@ -2189,7 +2189,6 @@ int main(int argc, char **argv) {
     g_object_set(name_renderer, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled_window), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
     gtk_tree_view_set_enable_search(GTK_TREE_VIEW(treeview), FALSE);
-    gtk_widget_set_tooltip_text(treeview, ui_text("Stations", "ListHelp"));
     GtkWidget *search_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     global_filter_entry = gtk_search_entry_new();
     gtk_widget_set_tooltip_text(global_filter_entry, ui_text("Stations", "Help"));
