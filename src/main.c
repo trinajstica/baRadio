@@ -30,7 +30,7 @@ static const char *version = "baRadio v" BARADIO_STRINGIFY(BARADIO_VERSION) ", 2
 static void on_gst_message(GstBus *bus, GstMessage *msg, gpointer user_data);
 static const char *get_db_path();
 static void save_last_played(const char *name);
-static void refresh_active_station_color();
+static void refresh_playback_ui();
 static void play_station(const char *name);
 static void detach_pipeline_bus();
 static void destroy_pipeline();
@@ -617,7 +617,7 @@ static void on_add_station(GtkMenuItem *item, gpointer user_data) {
             load_station_urls();  // Posodobi hash tabelo
             gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(filter_model));
             // Osveži ikono aktivne postaje (če predvaja)
-            refresh_active_station_color();
+            refresh_playback_ui();
             // Izberi novo postajo in nastavi fokus
             GtkTreeIter iter;
 
@@ -759,7 +759,7 @@ static void on_edit_station(GtkMenuItem *item, gpointer user_data) {
             load_station_urls();  // Posodobi hash tabelo
             gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(filter_model));
             // Osveži ikono aktivne postaje (če predvaja)
-            refresh_active_station_color();
+            refresh_playback_ui();
             // Ponovno izberi urejeno postajo (z novim imenom) in nastavi fokus
             GtkTreeIter iter;
 
@@ -849,7 +849,7 @@ static void on_delete_station(GtkMenuItem *item, gpointer user_data) {
         load_station_urls();  // Posodobi hash tabelo
         gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(filter_model));
         // Osveži ikono aktivne postaje (če predvaja)
-        refresh_active_station_color();
+        refresh_playback_ui();
         // Nastavi fokus na vrstico nad izbrisano (če obstaja)
         if (deleted_path) {
             gtk_tree_view_set_cursor(GTK_TREE_VIEW(treeview), deleted_path, NULL, FALSE);
@@ -958,7 +958,7 @@ void on_toggle_favorite(GtkMenuItem *item, gpointer user_data) {
     fill_station_store(GTK_LIST_STORE(gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(filter_model))), NULL);
     gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(filter_model));
     // Osveži UI
-    refresh_active_station_color();
+    refresh_playback_ui();
 
     /* If we removed a favorite while viewing only favorites, the item disappears from the model:
        v tem primeru izberemo vrstico nad staro pozicijo (old_index - 1) če obstaja, sicer počistimo selekcijo.
@@ -1014,7 +1014,48 @@ void on_toggle_favorite(GtkMenuItem *item, gpointer user_data) {
     g_free(name);
 }
 
+static GtkWidget *global_filter_entry;
+static GtkWidget *empty_message;
+static GtkWidget *station_count;
+static gchar *search_string;
+
+static const gchar *ui_text(const gchar *group, const gchar *key) {
+    static GKeyFile *strings;
+    if (!strings) {
+        GBytes *data = g_resources_lookup_data("/si/baradio/theme.ini", G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
+        strings = g_key_file_new();
+        g_key_file_load_from_bytes(strings, data, G_KEY_FILE_KEEP_TRANSLATIONS, NULL);
+        g_bytes_unref(data);
+    }
+    g_autofree gchar *value = g_key_file_get_locale_string(strings, group, key, "sl", NULL);
+    return g_intern_string(value);
+}
+
+static void update_results(GtkTreeModel *model) {
+    gint visible = gtk_tree_model_iter_n_children(model, NULL);
+    gint total = gtk_tree_model_iter_n_children(gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(model)), NULL);
+    g_autofree gchar *count = g_strdup_printf("%d / %d", visible, total);
+    gtk_label_set_text(GTK_LABEL(station_count), count);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(global_filter_entry),
+        ui_text("Stations", favorite_filter_enabled ? "SearchFavorites" : "Search"));
+    gtk_widget_set_visible(empty_message, !visible);
+    if (!visible) {
+        const gchar *key = "Empty";
+        if (total && search_string)
+            key = favorite_filter_enabled ? "NoFavoriteResults" : "NoResults";
+        else if (total && favorite_filter_enabled)
+            key = "NoFavorites";
+        gtk_label_set_text(GTK_LABEL(empty_message), ui_text("Stations", key));
+    } else if (!gtk_tree_selection_count_selected_rows(gtk_tree_view_get_selection(GTK_TREE_VIEW(treeview)))) {
+        GtkTreePath *first = gtk_tree_path_new_first();
+        gtk_tree_view_set_cursor(GTK_TREE_VIEW(treeview), first, NULL, FALSE);
+        gtk_tree_path_free(first);
+    }
+}
+
 static void update_favorites_icon(GtkToggleButton *button) {
+    gtk_widget_set_tooltip_text(GTK_WIDGET(button),
+        ui_text("Stations", favorite_filter_enabled ? "All" : "Favorites"));
     GtkImage *image = GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(button)));
     const char *icon = gtk_toggle_button_get_active(button)
         ? "starred-symbolic" : "non-starred-symbolic";
@@ -1030,9 +1071,10 @@ static void on_fav_toggle_clicked(GtkToggleButton *button, gpointer user_data) {
     // Refiltiraj model
     GtkTreeModel *filter_model = GTK_TREE_MODEL(gtk_tree_view_get_model(GTK_TREE_VIEW(treeview)));
     gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(filter_model));
+    update_results(filter_model);
 }
 
-static GtkWidget *global_filter_entry = NULL;
+
 
 // Globalne spremenljivke za kontrolne gumbe
 static GtkWidget *play_button = NULL;
@@ -1067,25 +1109,9 @@ void on_play_clicked(GtkButton *button, gpointer user_data) {
         // Če že predvaja, ustavi (kot je bila logika v stop)
         destroy_pipeline();
         gtk_label_set_text(GTK_LABEL(label), "Ni predvajanja...");
-        // Odstrani barvo iz vseh postaj
-        GtkTreeModel *filter_model = GTK_TREE_MODEL(gtk_tree_view_get_model(GTK_TREE_VIEW(treeview)));
-        GtkTreeModel *model = gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(filter_model));
-        GtkTreeIter iter;
-        gboolean valid = gtk_tree_model_get_iter_first(filter_model, &iter);
-        while (valid) {
-            GtkTreeIter child_iter;
-            gtk_tree_model_filter_convert_iter_to_child_iter(GTK_TREE_MODEL_FILTER(filter_model), &child_iter, &iter);
-            gtk_list_store_set(GTK_LIST_STORE(model), &child_iter, 0, "", -1);  // Odstrani ikono
-            valid = gtk_tree_model_iter_next(filter_model, &iter);
-        }
-        // Nastavi ikono na Play
-            if (play_button) {
-                GtkWidget *img = gtk_image_new_from_icon_name("media-playback-start-symbolic", GTK_ICON_SIZE_BUTTON);
-                gtk_button_set_image(GTK_BUTTON(play_button), img);
-                gtk_widget_set_tooltip_text(play_button, "Predvajaj");
-                update_play_item_label();
-                update_current_playing_item();
-            }
+        refresh_playback_ui();
+        update_play_item_label();
+        update_current_playing_item();
     } else {
         // Če pipeline ne obstaja, predvajaj izbrano postajo v treeview
         GtkTreeModel *filter_model = GTK_TREE_MODEL(gtk_tree_view_get_model(GTK_TREE_VIEW(treeview)));
@@ -1097,14 +1123,6 @@ void on_play_clicked(GtkButton *button, gpointer user_data) {
             if (name) {
                 play_station(name);
                 g_free(name);
-                // Nastavi ikono na Pause
-                if (play_button) {
-                    GtkWidget *img = gtk_image_new_from_icon_name("media-playback-pause-symbolic", GTK_ICON_SIZE_BUTTON);
-                    gtk_button_set_image(GTK_BUTTON(play_button), img);
-                    gtk_widget_set_tooltip_text(play_button, "Ustavi");
-                    update_play_item_label();
-                    update_current_playing_item();
-                }
             }
         }
     }
@@ -1149,30 +1167,24 @@ static void on_previous_clicked(GtkButton *button, gpointer user_data) {
 // Pot do baze
 
 // Pomožna funkcija za osvežitev barve aktivne postaje
-static void refresh_active_station_color() {
-    if (!pipeline || strlen(current_station) == 0) return;
-
-    GtkTreeModel *filter_model = GTK_TREE_MODEL(gtk_tree_view_get_model(GTK_TREE_VIEW(treeview)));
-    GtkTreeModel *model = gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(filter_model));
+static void refresh_playback_ui() {
+    if (play_button) {
+        const gchar *icon = pipeline ? "media-playback-stop-symbolic" : "media-playback-start-symbolic";
+        gtk_button_set_image(GTK_BUTTON(play_button), gtk_image_new_from_icon_name(icon, GTK_ICON_SIZE_BUTTON));
+        gtk_widget_set_tooltip_text(play_button, ui_text("Stations", pipeline ? "Stop" : "Play"));
+    }
+    GtkTreeModel *model = gtk_tree_model_filter_get_model(
+        GTK_TREE_MODEL_FILTER(gtk_tree_view_get_model(GTK_TREE_VIEW(treeview))));
     GtkTreeIter iter;
-    // Iteriraj skozi base model
-        gboolean valid = gtk_tree_model_get_iter_first(model, &iter);
-
-    while (valid) {
-        gchar *name = NULL;
-        gtk_tree_model_get(model, &iter, 1, &name, -1);  // Stolpec 1 je ime
-
-        if (name) {
-            const char *url = g_hash_table_lookup(station_urls, name);
-            // Če je URL enak trenutni postaji, nastavi ikono ▶, sicer odstrani ikono
-            if (url && strcmp(url, current_station) == 0) {
-                gtk_list_store_set(GTK_LIST_STORE(model), &iter, 0, "▶", -1);
-            } else {
-                gtk_list_store_set(GTK_LIST_STORE(model), &iter, 0, "", -1);
-            }
-            g_free(name);
-        }
-        valid = gtk_tree_model_iter_next(model, &iter);
+    for (gboolean valid = gtk_tree_model_get_iter_first(model, &iter); valid;
+         valid = gtk_tree_model_iter_next(model, &iter)) {
+        g_autofree gchar *name = NULL;
+        g_autofree gchar *marker = NULL;
+        gtk_tree_model_get(model, &iter, 0, &marker, 1, &name, -1);
+        const gchar *url = pipeline && name ? g_hash_table_lookup(station_urls, name) : NULL;
+        const gchar *next = url && !strcmp(url, current_station) ? "▶" : "";
+        if (g_strcmp0(marker, next))
+            gtk_list_store_set(GTK_LIST_STORE(model), &iter, 0, next, -1);
     }
 }
 
@@ -1214,25 +1226,20 @@ static void clear_last_played() {
     sqlite3_close(db);
 }
 
-// Globalni iskalni niz za filter
-static char search_string[128] = "";
+gboolean on_filter_entry_key_press(GtkWidget *, GdkEventKey *, gpointer);
 
 // Globalni handler za ESC na glavnem oknu
 gboolean on_main_window_key_press(GtkWidget *widget, GdkEventKey *event, gpointer user_data) {
     (void)widget;
-    // Prestrezanje multimedijskih tipk
+    if ((event->state & gtk_accelerator_get_default_mod_mask()) == GDK_CONTROL_MASK &&
+        gdk_keyval_to_lower(event->keyval) == GDK_KEY_f) {
+        gtk_widget_grab_focus(global_filter_entry);
+        gtk_editable_select_region(GTK_EDITABLE(global_filter_entry), 0, -1);
+        return TRUE;
+    }
     switch (event->keyval) {
         case GDK_KEY_Escape:
-            if (global_filter_entry) {
-                gtk_entry_set_text(GTK_ENTRY(global_filter_entry), "");
-                gtk_entry_set_placeholder_text(GTK_ENTRY(global_filter_entry), NULL); // odstrani placeholder
-                gtk_widget_hide(global_filter_entry);
-                search_string[0] = '\0';
-                gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(user_data));
-                gtk_widget_grab_focus(treeview); // Postavi fokus na treeview
-                return TRUE;
-            }
-            break;
+            return on_filter_entry_key_press(global_filter_entry, event, user_data);
         case GDK_KEY_AudioPlay:
         case GDK_KEY_AudioPause:
             // Play/Pause toggle ali predvajaj izbrano postajo, če pipeline == NULL
@@ -1245,7 +1252,7 @@ gboolean on_main_window_key_press(GtkWidget *widget, GdkEventKey *event, gpointe
                 } else if (state == GST_STATE_PAUSED) {
                     gst_element_set_state(pipeline, GST_STATE_PLAYING);
                     gtk_label_set_text(GTK_LABEL(label), strlen(current_song) > 0 ? current_song : "Predvajanje...");
-                    refresh_active_station_color(); // Osveži barvo aktivne postaje
+                    refresh_playback_ui(); // Osveži barvo aktivne postaje
                 }
             } else {
                 // Če pipeline ne obstaja, predvajaj izbrano postajo v treeview
@@ -1263,22 +1270,7 @@ gboolean on_main_window_key_press(GtkWidget *widget, GdkEventKey *event, gpointe
             }
             return TRUE;
         case GDK_KEY_AudioStop:
-            // Stop
-            if (pipeline) {
-                destroy_pipeline();
-                gtk_label_set_text(GTK_LABEL(label), "Ni predvajanja...");
-                // Odstrani ikone iz vseh postaj
-                GtkTreeModel *filter_model = GTK_TREE_MODEL(gtk_tree_view_get_model(GTK_TREE_VIEW(treeview)));
-                GtkTreeModel *model = gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(filter_model));
-                GtkTreeIter iter2;
-                gboolean valid = gtk_tree_model_get_iter_first(filter_model, &iter2);
-                while (valid) {
-                    GtkTreeIter child_iter2;
-                    gtk_tree_model_filter_convert_iter_to_child_iter(GTK_TREE_MODEL_FILTER(filter_model), &child_iter2, &iter2);
-                    gtk_list_store_set(GTK_LIST_STORE(model), &child_iter2, 0, "", -1);  // Odstrani ikono
-                    valid = gtk_tree_model_iter_next(filter_model, &iter2);
-                }
-            }
+            if (pipeline) on_play_clicked(NULL, NULL);
             return TRUE;
         case GDK_KEY_AudioNext:
         case GDK_KEY_AudioForward:
@@ -1325,10 +1317,6 @@ gboolean on_main_window_key_press(GtkWidget *widget, GdkEventKey *event, gpointe
 gboolean on_filter_entry_key_press(GtkWidget *entry, GdkEventKey *event, gpointer user_data) {
     if (event->keyval == GDK_KEY_Escape) {
         gtk_entry_set_text(GTK_ENTRY(entry), "");
-        gtk_entry_set_placeholder_text(GTK_ENTRY(entry), NULL); // odstrani placeholder
-        gtk_widget_hide(entry);
-        search_string[0] = '\0';
-        gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(user_data));
         gtk_widget_grab_focus(treeview); // Postavi fokus na treeview
 
         // Premakni selekcijo na trenutno aktivno postajo, če obstaja
@@ -1385,75 +1373,47 @@ gboolean on_filter_entry_key_press(GtkWidget *entry, GdkEventKey *event, gpointe
         }
         return TRUE;
     } else if (event->keyval == GDK_KEY_Return || event->keyval == GDK_KEY_KP_Enter) {
-        // Enter - toggle play/stop for selected station, update icon
-        GtkTreeModel *filter_model = GTK_TREE_MODEL(gtk_tree_view_get_model(GTK_TREE_VIEW(treeview)));
-        GtkTreeSelection *selection = gtk_tree_view_get_selection(GTK_TREE_VIEW(treeview));
-        GtkTreeIter iter;
-        if (gtk_tree_selection_get_selected(selection, NULL, &iter)) {
-            gchar *name = NULL;
-            gtk_tree_model_get(filter_model, &iter, 1, &name, -1);
-            if (name) {
-                const char *url = g_hash_table_lookup(station_urls, name);
-                if (url && pipeline && strcmp(current_station, url) == 0) {
-                    // Ustavi predvajanje (kot on_play_clicked)
-                    destroy_pipeline();
-                    gtk_label_set_text(GTK_LABEL(label), "Ni predvajanja...");
-                    // Odstrani barvo iz vseh postaj
-                    gboolean valid = gtk_tree_model_get_iter_first(filter_model, &iter);
-                    while (valid) {
-                        GtkTreeIter child_iter2;
-                        gtk_tree_model_filter_convert_iter_to_child_iter(GTK_TREE_MODEL_FILTER(filter_model), &child_iter2, &iter);
-                        gtk_list_store_set(GTK_LIST_STORE(gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(filter_model))), &child_iter2, 0, "", -1);
-                        valid = gtk_tree_model_iter_next(filter_model, &iter);
-                    }
-                    // Nastavi ikono na Play
-                    if (play_button) {
-                        GtkWidget *img = gtk_image_new_from_icon_name("media-playback-start-symbolic", GTK_ICON_SIZE_BUTTON);
-                        gtk_button_set_image(GTK_BUTTON(play_button), img);
-                        gtk_widget_set_tooltip_text(play_button, "Predvajaj");
-                        update_play_item_label();
-                        update_current_playing_item();
-                    }
-                } else {
-                    // Predvajaj izbrano postajo
-                    play_station(name);
-                    // Nastavi ikono na Pause
-                    if (play_button) {
-                        GtkWidget *img = gtk_image_new_from_icon_name("media-playback-pause-symbolic", GTK_ICON_SIZE_BUTTON);
-                        gtk_button_set_image(GTK_BUTTON(play_button), img);
-                        gtk_widget_set_tooltip_text(play_button, "Ustavi");
-                        update_play_item_label();
-                        update_current_playing_item();
-                    }
-                }
-                g_free(name);
-            }
+        GtkTreePath *path = NULL;
+        gtk_tree_view_get_cursor(GTK_TREE_VIEW(treeview), &path, NULL);
+        if (path) {
+            gtk_tree_view_row_activated(GTK_TREE_VIEW(treeview), path, NULL);
+            gtk_tree_path_free(path);
         }
         return TRUE;
     }
     return FALSE;
 }
 
-// Handler za tipke v treeview (prikaži filter_entry in fokusiraj, vstavi znak)
 gboolean on_treeview_key_press(GtkWidget *widget, GdkEventKey *event, gpointer user_data) {
-    (void)widget;
-    GtkWidget *entry = GTK_WIDGET(user_data);
-    if (g_unichar_isprint(gdk_keyval_to_unicode(event->keyval)) && !(event->state & GDK_CONTROL_MASK)) {
-        gboolean was_visible = gtk_widget_get_visible(entry);
-        gtk_widget_show(entry);
-        gtk_entry_set_placeholder_text(GTK_ENTRY(entry), "Išči postajo..."); // nastavi placeholder
-        gtk_widget_grab_focus(entry);
-        if (!was_visible || strlen(gtk_entry_get_text(GTK_ENTRY(entry))) == 0) {
-            // Če je vrstica bila prej skrita ali prazna, vstavi znak
-            gunichar c = gdk_keyval_to_unicode(event->keyval);
-            char buf[8] = {0};
-            g_unichar_to_utf8(c, buf);
-            gtk_entry_set_text(GTK_ENTRY(entry), buf);
-            gtk_editable_set_position(GTK_EDITABLE(entry), -1);
-            return TRUE;
-        }
+    GdkModifierType mods = event->state & gtk_accelerator_get_default_mod_mask();
+    if (mods == GDK_CONTROL_MASK && gdk_keyval_to_lower(event->keyval) == GDK_KEY_d) {
+        on_toggle_favorite(NULL, widget);
+        return TRUE;
     }
-    return FALSE;
+    if (!mods && event->keyval == GDK_KEY_space) {
+        on_play_clicked(NULL, NULL);
+        return TRUE;
+    }
+    gunichar c = gdk_keyval_to_unicode(event->keyval);
+    if ((mods & ~GDK_SHIFT_MASK) || !g_unichar_isprint(c)) return FALSE;
+    gchar buf[8] = {0};
+    g_unichar_to_utf8(c, buf);
+    gtk_widget_grab_focus(GTK_WIDGET(user_data));
+    gtk_entry_set_text(GTK_ENTRY(user_data), buf);
+    gtk_editable_set_position(GTK_EDITABLE(user_data), -1);
+    return TRUE;
+}
+
+static gchar *search_key(const gchar *text) {
+    g_autofree gchar *folded = g_utf8_casefold(text, -1);
+    gchar *normalized = g_utf8_normalize(folded, -1, G_NORMALIZE_NFD);
+    gchar *out = normalized;
+    for (gchar *p = normalized; *p; p = g_utf8_next_char(p)) {
+        gunichar c = g_utf8_get_char(p);
+        if (!g_unichar_ismark(c)) out += g_unichar_to_utf8(c, out);
+    }
+    *out = 0;
+    return g_strstrip(normalized);
 }
 
 // Funkcija za filtriranje vrstic glede na search_string
@@ -1467,17 +1427,13 @@ gboolean station_filter_func(GtkTreeModel *model, GtkTreeIter *iter, gpointer da
         g_free(fav);
         if (!isfav) return FALSE;
     }
-    if (search_string[0] == '\0') return TRUE;
+    if (!search_string) return TRUE;
     gchar *name = NULL;
     gtk_tree_model_get(model, iter, 1, &name, -1);  // Stolpec 1 je ime postaje
     gboolean match = FALSE;
     if (name) {
-        // Case-insensitive substring match
-        char *haystack = g_utf8_strdown(name, -1);
-        char *needle = g_utf8_strdown(search_string, -1);
-        if (strstr(haystack, needle)) match = TRUE;
-        g_free(haystack);
-        g_free(needle);
+        g_autofree gchar *haystack = search_key(name);
+        match = strstr(haystack, search_string) != NULL;
     }
     g_free(name);
     return match;
@@ -1501,9 +1457,11 @@ void fill_station_store(GtkListStore *store, const char *filter);
 // Handler za spremembo search entry
 void on_search_entry_changed(GtkEntry *entry, gpointer user_data) {
     const char *txt = gtk_entry_get_text(entry);
-    strncpy(search_string, txt, sizeof(search_string)-1);
-    search_string[sizeof(search_string)-1] = '\0';
+    g_free(search_string);
+    search_string = search_key(txt);
+    if (!*search_string) g_clear_pointer(&search_string, g_free);
     gtk_tree_model_filter_refilter(GTK_TREE_MODEL_FILTER(user_data));
+    update_results(GTK_TREE_MODEL(user_data));
 }
 
 // --- DRAG AND DROP HANDLERJI --- //
@@ -1522,7 +1480,7 @@ gboolean on_drag_motion(GtkWidget *widget, GdkDragContext *context, gint x, gint
     GtkTreeViewDropPosition pos;
 
     // Če imamo filter ali search, ne dovoli
-    if (favorite_filter_enabled || (search_string[0] != '\0')) {
+    if (favorite_filter_enabled || search_string) {
         gdk_drag_status(context, 0, time);
         return FALSE;
     }
@@ -1547,7 +1505,7 @@ gboolean on_drag_drop(GtkWidget *widget, GdkDragContext *context, gint x, gint y
     (void)user_data; (void)x; (void)y;
 
     // Če imamo filter ali search, ne dovoli
-    if (favorite_filter_enabled || (search_string[0] != '\0')) {
+    if (favorite_filter_enabled || search_string) {
         gtk_drag_finish(context, FALSE, FALSE, time);
         return TRUE; // Handled
     }
@@ -1572,7 +1530,7 @@ void on_drag_data_received(GtkWidget *widget, GdkDragContext *context, gint x, g
     GtkTreeViewDropPosition drop_pos;
 
     // 1. Preveri pogoje
-    if (favorite_filter_enabled || (search_string[0] != '\0')) {
+    if (favorite_filter_enabled || search_string) {
         gtk_drag_finish(context, FALSE, FALSE, time);
         return;
     }
@@ -1734,7 +1692,7 @@ static void on_gst_message(GstBus *bus, GstMessage *msg, gpointer user_data) {
         // Cleanup pipeline and update UI safely
         destroy_pipeline();
         gtk_label_set_text(GTK_LABEL(label), err_msg);
-        refresh_active_station_color();
+        refresh_playback_ui();
         update_play_item_label();
         update_current_playing_item();
         // Zaščita pred neskončnim auto-switchom pri izpadu interneta
@@ -1742,11 +1700,6 @@ static void on_gst_message(GstBus *bus, GstMessage *msg, gpointer user_data) {
         if (consecutive_stream_errors > 3) {
             consecutive_stream_errors = 0;
             gtk_label_set_text(GTK_LABEL(label), "Ni signala. Preveri internetno povezavo.");
-            if (play_button) {
-                GtkWidget *img = gtk_image_new_from_icon_name("media-playback-start-symbolic", GTK_ICON_SIZE_BUTTON);
-                gtk_button_set_image(GTK_BUTTON(play_button), img);
-                gtk_widget_set_tooltip_text(play_button, "Predvajaj");
-            }
             return;
         }
         // Poskusi samodejno preklop na naslednjo postajo, če obstaja v filter_model
@@ -1778,28 +1731,18 @@ static void on_gst_message(GstBus *bus, GstMessage *msg, gpointer user_data) {
                 valid = gtk_tree_model_iter_next(filter_model, &iter);
             }
             if (!switched) {
-                // Ni naslednje postaje; resetiraj gumb na Play
+                // Ni naslednje postaje
                 consecutive_stream_errors = 0;
-                if (play_button) {
-                    GtkWidget *img = gtk_image_new_from_icon_name("media-playback-start-symbolic", GTK_ICON_SIZE_BUTTON);
-                    gtk_button_set_image(GTK_BUTTON(play_button), img);
-                    gtk_widget_set_tooltip_text(play_button, "Predvajaj");
-                }
             }
         }
     } else if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_EOS) {
         // End-of-stream: stop playback cleanly
         destroy_pipeline();
         gtk_label_set_text(GTK_LABEL(label), "Konec predvajanja");
-        refresh_active_station_color();
+        refresh_playback_ui();
         update_play_item_label();
         update_current_playing_item();
         consecutive_stream_errors = 0;
-        if (play_button) {
-            GtkWidget *img = gtk_image_new_from_icon_name("media-playback-start-symbolic", GTK_ICON_SIZE_BUTTON);
-            gtk_button_set_image(GTK_BUTTON(play_button), img);
-            gtk_widget_set_tooltip_text(play_button, "Predvajaj");
-        }
     }
 }
 
@@ -1908,6 +1851,7 @@ void fill_station_store(GtkListStore *store, const char *filter) {
         }
     }
     sqlite3_close(db);
+    if (empty_message) update_results(gtk_tree_view_get_model(GTK_TREE_VIEW(treeview)));
 }
 
 // Funkcija za preurejanje postaj v bazi
@@ -2177,7 +2121,6 @@ void toggle_main_window(GtkMenuItem *item, gpointer user_data) {
         gtk_widget_hide(main_window);
     } else {
         gtk_widget_show_all(main_window);
-        gtk_widget_hide(global_filter_entry);
         gtk_window_set_position(GTK_WINDOW(main_window), GTK_WIN_POS_CENTER_ALWAYS);
         gtk_window_set_keep_above(GTK_WINDOW(main_window), FALSE);
         gtk_window_present(GTK_WINDOW(main_window));
@@ -2240,54 +2183,18 @@ void quit_app(GtkMenuItem *item, gpointer user_data) {
 // Handler za dvojni klik na postajo
 void on_station_activated(GtkTreeView *treeview, GtkTreePath *path, GtkTreeViewColumn *col, gpointer user_data) {
     (void)col; (void)user_data;
-    GtkTreeModel *filter_model = gtk_tree_view_get_model(treeview);
-    GtkTreeModel *model = gtk_tree_model_filter_get_model(GTK_TREE_MODEL_FILTER(filter_model));
+    GtkTreeModel *model = gtk_tree_view_get_model(treeview);
     GtkTreeIter iter;
-    if (gtk_tree_model_get_iter(filter_model, &iter, path)) {
-        GtkTreeIter child_iter;
-        gtk_tree_model_filter_convert_iter_to_child_iter(GTK_TREE_MODEL_FILTER(filter_model), &child_iter, &iter);
-        gchar *name = NULL;
-        gtk_tree_model_get(filter_model, &iter, 1, &name, -1);
-        if (name) {
-            // Preveri, če je ta postaja že aktivna in pipeline obstaja
-            const char *url = g_hash_table_lookup(station_urls, name);
-            if (url && pipeline && strcmp(current_station, url) == 0) {
-                // Ustavi predvajanje (kot on_play_clicked)
-                destroy_pipeline();
-                gtk_label_set_text(GTK_LABEL(label), "Ni predvajanja...");
-                // Odstrani barvo iz vseh postaj
-                gboolean valid = gtk_tree_model_get_iter_first(filter_model, &iter);
-                while (valid) {
-                    GtkTreeIter child_iter2;
-                    gtk_tree_model_filter_convert_iter_to_child_iter(GTK_TREE_MODEL_FILTER(filter_model), &child_iter2, &iter);
-                    gtk_list_store_set(GTK_LIST_STORE(model), &child_iter2, 0, "", -1);
-                    valid = gtk_tree_model_iter_next(filter_model, &iter);
-                }
-                // Nastavi ikono na Play
-                if (play_button) {
-                    GtkWidget *img = gtk_image_new_from_icon_name("media-playback-start-symbolic", GTK_ICON_SIZE_BUTTON);
-                    gtk_button_set_image(GTK_BUTTON(play_button), img);
-                    gtk_widget_set_tooltip_text(play_button, "Predvajaj");
-                }
-                // Posodobi tray meni
-                update_play_item_label();
-                update_current_playing_item();
-            } else {
-                // Predvajaj izbrano postajo
-                consecutive_stream_errors = 0;
-                play_station(name);
-                // Nastavi ikono na Pause
-                if (play_button) {
-                    GtkWidget *img = gtk_image_new_from_icon_name("media-playback-pause-symbolic", GTK_ICON_SIZE_BUTTON);
-                    gtk_button_set_image(GTK_BUTTON(play_button), img);
-                    gtk_widget_set_tooltip_text(play_button, "Ustavi");
-                }
-                // Posodobi tray meni
-                update_play_item_label();
-                update_current_playing_item();
-            }
-            g_free(name);
-        }
+    if (!gtk_tree_model_get_iter(model, &iter, path)) return;
+    g_autofree gchar *name = NULL;
+    gtk_tree_model_get(model, &iter, 1, &name, -1);
+    if (!name) return;
+    const char *url = g_hash_table_lookup(station_urls, name);
+    if (url && pipeline && !strcmp(current_station, url)) {
+        on_play_clicked(NULL, NULL);
+    } else {
+        consecutive_stream_errors = 0;
+        play_station(name);
     }
 }
 
@@ -2302,7 +2209,7 @@ static void play_station(const char *name) {
     if (strcmp(current_station, url) == 0 && pipeline) {
         destroy_pipeline();
         gtk_label_set_text(GTK_LABEL(label), "Ni predvajanja...");
-        refresh_active_station_color();
+        refresh_playback_ui();
         save_last_played(name);
         update_play_item_label();
         update_current_playing_item();
@@ -2334,7 +2241,7 @@ static void play_station(const char *name) {
             fprintf(stderr, "GStreamer: napaka pri pridobivanju busa za pipeline\n");
             gtk_label_set_text(GTK_LABEL(label), "Napaka pri predvajanju: ni bus-a");
             destroy_pipeline();
-            refresh_active_station_color();
+            refresh_playback_ui();
             save_last_played(name);
             update_play_item_label();
             update_current_playing_item();
@@ -2343,11 +2250,12 @@ static void play_station(const char *name) {
         gst_element_set_state(pipeline, GST_STATE_PLAYING);
         gtk_label_set_text(GTK_LABEL(label), "Povezovanje...");
         save_last_played(name);
-        refresh_active_station_color();
+        refresh_playback_ui();
         update_play_item_label();
         update_current_playing_item();
     } else {
         gtk_label_set_text(GTK_LABEL(label), "Napaka pri predvajanju!");
+        refresh_playback_ui();
     }
 }
 
@@ -2464,17 +2372,9 @@ static void update_theme_button(GtkButton *button) {
     gtk_image_set_from_icon_name(icon, dark ? "weather-clear-symbolic" :
                                  "weather-clear-night-symbolic", GTK_ICON_SIZE_BUTTON);
 
-    GBytes *data = g_resources_lookup_data("/si/baradio/theme.ini", G_RESOURCE_LOOKUP_FLAGS_NONE, NULL);
-    gsize size;
-    const gchar *contents = g_bytes_get_data(data, &size);
-    GKeyFile *strings = g_key_file_new();
-    g_key_file_load_from_data(strings, contents, size, G_KEY_FILE_KEEP_TRANSLATIONS, NULL);
-    gchar *tooltip = g_key_file_get_locale_string(strings, "Theme", dark ? "Light" : "Dark", "sl", NULL);
+    const gchar *tooltip = ui_text("Theme", dark ? "Light" : "Dark");
     gtk_widget_set_tooltip_text(GTK_WIDGET(button), tooltip);
     atk_object_set_name(gtk_widget_get_accessible(GTK_WIDGET(button)), tooltip);
-    g_free(tooltip);
-    g_key_file_unref(strings);
-    g_bytes_unref(data);
 }
 
 static void on_theme_clicked(GtkButton *button, gpointer user_data) {
@@ -2578,7 +2478,7 @@ int main(int argc, char **argv) {
     GtkWidget *img = gtk_image_new_from_icon_name("media-playback-start-symbolic", GTK_ICON_SIZE_BUTTON);
     gtk_button_set_image(GTK_BUTTON(play_button), img);
     gtk_button_set_relief(GTK_BUTTON(play_button), GTK_RELIEF_NORMAL);
-    gtk_widget_set_tooltip_text(play_button, "Predvajaj");
+    gtk_widget_set_tooltip_text(play_button, ui_text("Stations", "Play"));
     g_signal_connect(play_button, "clicked", G_CALLBACK(on_play_clicked), NULL);
     gtk_header_bar_pack_start(GTK_HEADER_BAR(header), play_button);
     // Sinhroniziraj labelo v tray meniju z začetnim stanjem predvajalnika
@@ -2606,7 +2506,6 @@ int main(int argc, char **argv) {
     gtk_button_set_image(GTK_BUTTON(fav_toggle_button), gtk_image_new());
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(fav_toggle_button), favorite_filter_enabled);
     update_favorites_icon(GTK_TOGGLE_BUTTON(fav_toggle_button));
-    gtk_widget_set_tooltip_text(fav_toggle_button, "Priljubljene (filter)");
     g_signal_connect(fav_toggle_button, "toggled", G_CALLBACK(on_fav_toggle_clicked), NULL);
 
     // Gumb za zapiranje okna (close) – ročno, ker je built-in na Plasma neviden.
@@ -2676,7 +2575,26 @@ int main(int argc, char **argv) {
     gtk_container_add(GTK_CONTAINER(scrolled_window), treeview);
     gtk_widget_set_name(scrolled_window, "station_list");
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scrolled_window), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    gtk_box_pack_start(GTK_BOX(vbox), scrolled_window, TRUE, TRUE, 0);
+    gtk_tree_view_set_enable_search(GTK_TREE_VIEW(treeview), FALSE);
+    gtk_widget_set_tooltip_text(treeview, ui_text("Stations", "ListHelp"));
+    GtkWidget *search_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    global_filter_entry = gtk_search_entry_new();
+    gtk_widget_set_tooltip_text(global_filter_entry, ui_text("Stations", "Help"));
+    station_count = gtk_label_new(NULL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(station_count), GTK_STYLE_CLASS_DIM_LABEL);
+    gtk_box_pack_start(GTK_BOX(search_row), global_filter_entry, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(search_row), station_count, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(vbox), search_row, FALSE, FALSE, 0);
+
+    GtkWidget *overlay = gtk_overlay_new();
+    gtk_container_add(GTK_CONTAINER(overlay), scrolled_window);
+    empty_message = gtk_label_new(NULL);
+    gtk_widget_set_no_show_all(empty_message, TRUE);
+    gtk_label_set_justify(GTK_LABEL(empty_message), GTK_JUSTIFY_CENTER);
+    gtk_label_set_line_wrap(GTK_LABEL(empty_message), TRUE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), empty_message);
+    gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(overlay), empty_message, TRUE);
+    gtk_box_pack_start(GTK_BOX(vbox), overlay, TRUE, TRUE, 0);
 
     // Po napolnitvi modela izberi vrstico z zadnjo predvajano postajo (če obstaja)
     if (last_played_name && strlen(last_played_name) > 0) {
@@ -2706,22 +2624,16 @@ int main(int argc, char **argv) {
     // Priključi handler za desni klik na treeview
     g_signal_connect(treeview, "button-press-event", G_CALLBACK(on_treeview_button_press), NULL);
 
-    // Custom filter entry pod seznamom
-    GtkWidget *filter_entry = gtk_entry_new();
-    // Placeholder nastavimo dinamično, ko je vrstica prikazana
-    gtk_box_pack_start(GTK_BOX(vbox), filter_entry, FALSE, FALSE, 0);
-    gtk_widget_hide(filter_entry);
-
-    // Nastavi globalni kazalec za globalni ESC handler
-    global_filter_entry = filter_entry;
+    GtkWidget *filter_entry = global_filter_entry;
+    update_results(filter_model);
 
     // Handler za spremembo filter entry
     g_signal_connect(filter_entry, "changed", G_CALLBACK(on_search_entry_changed), filter_model);
 
-    // Handler za tipke v filter entry (ESC skrije in pobriše)
+    // Handler za tipke v filter entry (Esc počisti iskanje)
     g_signal_connect(filter_entry, "key-press-event", G_CALLBACK(on_filter_entry_key_press), filter_model);
 
-    // Handler za tipke v treeview (vsaka tipka prikaže filter_entry in fokusira nanj)
+    // Tipkanje na seznamu začne iskanje
     g_signal_connect(treeview, "key-press-event", G_CALLBACK(on_treeview_key_press), filter_entry);
 
     // Globalni handler za ESC na glavnem oknu
