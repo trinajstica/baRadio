@@ -1,16 +1,22 @@
+headerbar {
+  min-height: 40px;
+  padding: 0 7px;
+}
+
 headerbar button {
-  min-width: 24px;
+  padding: 0;
+  min-width: 28px;
   min-height: 28px;
 }
 
 #station_label {
-  font-size: 15px;
+  font-size: 14px;
   font-weight: bold;
-  padding: 10px;
+  padding: 4px;
 }
 
 #station_list {
-  font-size: 16px;
+  font-size: 14px;
 }
 
 treeview.view:selected {
