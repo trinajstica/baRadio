@@ -66,9 +66,7 @@ static gboolean playing, paused;
 static guint64 track_id;
 static void pause_live(void);
 static gboolean start_stream(gpointer data);
-static GtkWidget *volume, *mute, *bands[3];
-static GstElement *equalizer;
-static const gchar *band_keys[] = {"band0", "band1", "band2"};
+static GtkWidget *volume, *mute;
 static const gchar *ui_text(const gchar *group, const gchar *key);
 static void update_results(GtkTreeModel *model);
 static void on_next_clicked(GtkButton *, gpointer);
@@ -823,12 +821,8 @@ static guint audio_save_timer;
 static gboolean save_audio(gpointer data) {
     (void)data;
     audio_save_timer = 0;
-    for (int i = 0; i < 4; i++) {
-        GtkWidget *slider = i ? bands[i-1] : volume;
-        if (!slider) continue;
-        g_autofree gchar *value = g_strdup_printf("%.0f", gtk_range_get_value(GTK_RANGE(slider)));
-        set_setting(i ? band_keys[i-1] : "volume", value);
-    }
+    g_autofree gchar *value = g_strdup_printf("%.0f", gtk_range_get_value(GTK_RANGE(volume)));
+    set_setting("volume", value);
     set_setting("mute", gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(mute)) ? "1" : "0");
     return G_SOURCE_REMOVE;
 }
@@ -837,9 +831,6 @@ static void apply_audio(void) {
     gboolean muted = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(mute));
     double level = gtk_range_get_value(GTK_RANGE(volume)) / 100;
     if (pipeline) g_object_set(pipeline, "volume", level, "mute", muted, NULL);
-    if (equalizer)
-        for (int i = 0; i < 3; i++)
-            g_object_set(equalizer, band_keys[i], gtk_range_get_value(GTK_RANGE(bands[i])), NULL);
     gtk_image_set_from_icon_name(GTK_IMAGE(gtk_button_get_image(GTK_BUTTON(mute))),
         muted || !level ? "audio-volume-muted-symbolic" :
         level < .35 ? "audio-volume-low-symbolic" :
@@ -855,23 +846,7 @@ static void audio_changed(GtkWidget *widget, gpointer data) {
     apply_audio();
     if (audio_save_timer) g_source_remove(audio_save_timer);
     audio_save_timer = g_timeout_add(350, save_audio, NULL);
-    if (widget == volume || widget == mute) mpris_changed();
-}
-
-static GtkWidget *audio_scale(const gchar *key, const gchar *title, int min, int max, int initial) {
-    GtkWidget *scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, min, max, 1);
-    g_autofree gchar *saved = get_setting(key);
-    gtk_range_set_value(GTK_RANGE(scale), saved ? atoi(saved) : initial);
-    gtk_scale_set_value_pos(GTK_SCALE(scale), GTK_POS_RIGHT);
-    gtk_widget_set_tooltip_text(scale, title);
-    atk_object_set_name(gtk_widget_get_accessible(scale), title);
-    g_signal_connect(scale, "value-changed", G_CALLBACK(audio_changed), NULL);
-    return scale;
-}
-
-static void reset_bands(GtkButton *button, gpointer data) {
-    (void)button; (void)data;
-    for (int i = 0; i < 3; i++) gtk_range_set_value(GTK_RANGE(bands[i]), 0);
+    mpris_changed();
 }
 
 static GtkWidget *audio_controls(void) {
@@ -882,35 +857,16 @@ static GtkWidget *audio_controls(void) {
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(mute), !g_strcmp0(saved, "1"));
     g_signal_connect(mute, "toggled", G_CALLBACK(audio_changed), NULL);
     gtk_box_pack_start(GTK_BOX(row), mute, FALSE, FALSE, 0);
-    volume = audio_scale("volume", ui_text("Audio", "Volume"), 0, 100, 100);
+    volume = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 100, 1);
+    g_autofree gchar *level = get_setting("volume");
+    gtk_range_set_value(GTK_RANGE(volume), level ? atoi(level) : 100);
+    gtk_scale_set_value_pos(GTK_SCALE(volume), GTK_POS_RIGHT);
+    const gchar *title = ui_text("Audio", "Volume");
+    gtk_widget_set_tooltip_text(volume, title);
+    atk_object_set_name(gtk_widget_get_accessible(volume), title);
+    g_signal_connect(volume, "value-changed", G_CALLBACK(audio_changed), NULL);
     gtk_box_pack_start(GTK_BOX(row), volume, TRUE, TRUE, 0);
     apply_audio();
-    GstElementFactory *factory = gst_element_factory_find("equalizer-3bands");
-    if (!factory) return row;
-    gst_object_unref(factory);
-    GtkWidget *button = gtk_menu_button_new();
-    gtk_button_set_image(GTK_BUTTON(button), gtk_image_new_from_icon_name("preferences-system-symbolic", GTK_ICON_SIZE_BUTTON));
-    gtk_widget_set_tooltip_text(button, ui_text("Audio", "EQ"));
-    atk_object_set_name(gtk_widget_get_accessible(button), ui_text("Audio", "EQ"));
-    GtkWidget *popover = gtk_popover_new(button);
-    GtkWidget *grid = gtk_grid_new();
-    gtk_container_set_border_width(GTK_CONTAINER(grid), 10);
-    gtk_grid_set_column_spacing(GTK_GRID(grid), 8);
-    const gchar *keys[] = {"Bass", "Mid", "High"};
-    for (int i = 0; i < 3; i++) {
-        const gchar *title = ui_text("Audio", keys[i]);
-        bands[i] = audio_scale(band_keys[i], title, -12, 12, 0);
-        gtk_widget_set_size_request(bands[i], 180, -1);
-        gtk_grid_attach(GTK_GRID(grid), gtk_label_new(title), 0, i, 1, 1);
-        gtk_grid_attach(GTK_GRID(grid), bands[i], 1, i, 1, 1);
-    }
-    GtkWidget *reset = gtk_button_new_with_label(ui_text("Audio", "Reset"));
-    g_signal_connect(reset, "clicked", G_CALLBACK(reset_bands), NULL);
-    gtk_grid_attach(GTK_GRID(grid), reset, 0, 3, 2, 1);
-    gtk_container_add(GTK_CONTAINER(popover), grid);
-    gtk_widget_show_all(grid);
-    gtk_menu_button_set_popover(GTK_MENU_BUTTON(button), popover);
-    gtk_box_pack_end(GTK_BOX(row), button, FALSE, FALSE, 0);
     return row;
 }
 
@@ -934,7 +890,6 @@ static void release_stream(void) {
     g_clear_handle_id(&connect_timer, g_source_remove);
     g_clear_handle_id(&stable_timer, g_source_remove);
     detach_pipeline_bus();
-    equalizer = NULL;
     playing = FALSE;
     if (pipeline) {
         /* Only the detached player goes to the worker. GTK and the new bus stay here. */
@@ -1875,10 +1830,6 @@ static gboolean start_stream(gpointer data) {
     /* GstPlayFlags: disable video, text and visualisations for radio. */
     g_object_set(pipeline, "flags", flags & ~(1u | 4u | 8u), "uri", current_station, NULL);
     g_signal_connect(pipeline, "source-setup", G_CALLBACK(source_setup), NULL);
-    if (bands[0]) {
-        equalizer = gst_element_factory_make("equalizer-3bands", NULL);
-        if (equalizer) g_object_set(pipeline, "audio-filter", equalizer, NULL);
-    }
     apply_audio();
     active_pipeline_bus = gst_element_get_bus(pipeline);
     gst_bus_add_signal_watch(active_pipeline_bus);
@@ -2323,10 +2274,10 @@ int main(int argc, char **argv) {
         "category", "ApplicationStatus",
         NULL
     );
-    app_indicator_set_status(indicator, APP_INDICATOR_STATUS_ACTIVE);
-
     GtkIconTheme *theme = gtk_icon_theme_get_default();
     if (!gtk_icon_theme_has_icon(theme, "baradio")) {
+        /* The panel runs separately and cannot see GTK's local search paths. */
+        gboolean found = FALSE;
         g_autofree gchar *exe = g_file_read_link("/proc/self/exe", NULL);
         g_autofree gchar *dir = exe ? g_path_get_dirname(exe) : NULL;
         const gchar *paths[] = {dir, "/usr/local/share/pixmaps", "/usr/local/share/icons/hicolor/scalable/apps"};
@@ -2334,15 +2285,17 @@ int main(int argc, char **argv) {
             if (!paths[i]) continue;
             g_autofree gchar *svg = g_build_filename(paths[i], "baradio.svg", NULL);
             g_autofree gchar *png = g_build_filename(paths[i], "baradio.png", NULL);
-            if (g_file_test(svg, G_FILE_TEST_IS_REGULAR) || g_file_test(png, G_FILE_TEST_IS_REGULAR)) {
-                gtk_icon_theme_append_search_path(theme, paths[i]);
-                app_indicator_set_icon_theme_path(indicator, paths[i]);
+            const gchar *icon = g_file_test(svg, G_FILE_TEST_IS_REGULAR) ? svg : png;
+            if (g_file_test(icon, G_FILE_TEST_IS_REGULAR)) {
+                app_indicator_set_icon_full(indicator, icon, version);
+                found = TRUE;
                 break;
             }
         }
-        if (!gtk_icon_theme_has_icon(theme, "baradio"))
+        if (!found)
             app_indicator_set_icon_full(indicator, "audio-x-generic", version);
     }
+    app_indicator_set_status(indicator, APP_INDICATOR_STATUS_ACTIVE);
 
     // Tray meni
     GtkWidget *menu = gtk_menu_new();
