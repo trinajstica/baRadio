@@ -1733,10 +1733,10 @@ G_DEFINE_TYPE(RadioIndicator, radio_indicator, APP_INDICATOR_TYPE)
 
 static GtkStatusIcon *radio_fallback(AppIndicator *indicator) {
     (void)indicator;
-    /* GtkStatusIcon requires X11. Keep the player accessible without a tray. */
+    /* Ne reagiramo na (začasno) izginotje tray watcherja: ob reloadu tray
+       razširitve se ikona sama ponovno vzpostavi, ko watcher spet obstaja.
+       Glavno okno mora ostati skrito — aplikacija teče samo v trayju. */
     tray_unavailable = TRUE;
-    gtk_widget_show_all(main_window);
-    update_show_item_label();
     return NULL;
 }
 
@@ -2357,7 +2357,9 @@ int main(int argc, char **argv) {
     // Inicialno osveži current_playing_item
     update_current_playing_item();
 
-    // Okno je ob zagonu skrito (če želiš)
+    /* Ob zagonu se glavno okno NE prikaže — aplikacija ostane samo v tray ikoni.
+       Okno se prikaže šele na izrecno zahtevo (tray meni "Show" oz. MPRIS Raise). */
+    gtk_widget_hide(main_window);
 
     mpris_register();
     gtk_main();
